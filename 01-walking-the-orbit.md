@@ -7,7 +7,7 @@ abstract: "We revisit the Blum–Micali generator by replacing modular exponenti
 
 ## Abstract
 
-The Blum–Micali generator demonstrates that the discrete logarithm problem implies a cryptographically secure pseudorandom generator, but its reliance on a full modular exponentiation per output bit renders it impractical. This work revisits the construction from a different perspective: instead of repeatedly jumping to new orbit positions via exponentiation, we walk the multiplicative orbit of a generator in ℤ\*_p using a single modular multiplication per step.
+The Blum–Micali generator demonstrates that the discrete logarithm problem implies a cryptographically secure pseudorandom generator, but its reliance on a full modular exponentiation per output bit renders it impractical. This work revisits the construction from a different perspective: instead of repeatedly jumping to new orbit positions via exponentiation, we walk the multiplicative orbit of a generator in $\mathbb{Z}$\*_p using a single modular multiplication per step.
 
 We observe that the carry bit produced during this walk — indicating whether modular reduction occurs — serves as the same hard-core predicate used in Blum–Micali, but at constant cost. However, a single walking chain is not secure: successive output bits leak information about the internal state due to the invertibility of the underlying group operation.
 
@@ -15,15 +15,15 @@ To address this, we introduce a three-register construction in which two chains 
 
 This architecture replaces the per-step one-way permutation of Blum–Micali with a layered design: efficient orbit walking for throughput, hidden-state feedback to limit information leakage, and periodic nonlinear transformations to impede reconstruction. An optional Diffie–Hellman exponentiation step can be applied at configurable rate to strengthen the connection to standard hardness assumptions.
 
-The resulting generator achieves high throughput — approximately 1 Gbit/s on modern CPUs — while retaining a clear security rationale grounded in the structure of ℤ\*_p. We present this construction as a practical design motivated by number-theoretic hardness, and as a basis for further formal analysis.
+The resulting generator achieves high throughput — approximately 1 Gbit/s on modern CPUs — while retaining a clear security rationale grounded in the structure of $\mathbb{Z}$\*_p. We present this construction as a practical design motivated by number-theoretic hardness, and as a basis for further formal analysis.
 
 ## 1. Problem
 
 Cryptographically secure pseudorandom number generators (CSPRNGs) require two properties: statistical quality (indistinguishable from true randomness) and computational security (no efficient adversary can predict future outputs from past outputs). The gold standard for provable security is reduction to a hard mathematical problem — if breaking the RNG implies solving the hard problem, the RNG is as secure as the problem is hard.
 
-The Blum–Micali generator [BlumMicali1984:hardcore-predicate] achieves this for the discrete logarithm problem. Given a prime p and generator g of ℤ\*_p, the generator produces one bit per iteration by computing g^x mod p and testing whether the result exceeds p/2. This bit — the hard-core predicate of the discrete logarithm — is provably unpredictable under the DLP assumption.
+The Blum–Micali generator [BlumMicali1984:hardcore-predicate] achieves this for the discrete logarithm problem. Given a prime p and generator g of $\mathbb{Z}$\*_p, the generator produces one bit per iteration by computing g^x mod p and testing whether the result exceeds p/2. This bit — the hard-core predicate of the discrete logarithm — is provably unpredictable under the DLP assumption.
 
-The problem: Blum-Micali requires a full modular exponentiation per output bit. For an n-bit prime, this costs O(n) modular multiplications per bit, each of which is O(n²) in bit complexity. The total cost is O(n³) bit operations per random bit. For a 2048-bit prime, this translates to roughly 10⁹ bit operations per output bit — orders of magnitude slower than practical PRNGs like ChaCha20 or AES-CTR, which produce random bits at hardware speed.
+The problem: Blum-Micali requires a full modular exponentiation per output bit. For an n-bit prime, this costs O(n) modular multiplications per bit, each of which is O(n²) in bit complexity. The total cost is O(n³) bit operations per random bit. For a 2048-bit prime, this translates to roughly 10$^9$ bit operations per output bit — orders of magnitude slower than practical PRNGs like ChaCha20 or AES-CTR, which produce random bits at hardware speed.
 
 This performance gap has made Blum-Micali a theoretical landmark but a practical footnote. Nobody uses it.
 
@@ -49,7 +49,7 @@ The cost breakdown for an n-bit prime:
 - Per output bit: O(n³) or O(n² log n) bit operations
 - Throughput: approximately n³ clock cycles per bit
 
-For n = 2048: roughly 8 × 10⁹ operations per bit, yielding kilobits per second on modern hardware. Compared to ChaCha20 at ~10 gigabits per second, Blum-Micali is six orders of magnitude slower.
+For n = 2048: roughly 8 × 10$^9$ operations per bit, yielding kilobits per second on modern hardware. Compared to ChaCha20 at ~10 gigabits per second, Blum-Micali is six orders of magnitude slower.
 
 ## 3. Walking the Orbit
 
@@ -251,7 +251,7 @@ This is described in section 6.
 
 Orbit positions near g^0 = 1 produce predictable carries. For the 57-bit prime, a standing wave in the carry statistics extends up to approximately position 120. The safe threshold is p_bits² (= 3,249 for 57 bits). Above this, the worst-case deviation from 50% is within 3σ of the expected variance. This disappearance of exploitable statistical structure at cryptographic prime sizes is analogous to the phase-transition phenomenon in random constraint satisfaction [Cheeseman1991:sat-phase-transition], where problem instances near the critical threshold lose all structure that solvers could exploit.
 
-When keyed initialization produces a running exponent below p_bits², exactly ceil(log₂(p_bits²)) escape squarings are applied (= 12 for 57 bits). This is the smallest uniform count that guarantees every starting exponent 1 ≤ a < p_bits² reaches a × 2^k ≥ p_bits², without risk of wrapping past the group order.
+When keyed initialization produces a running exponent below p_bits², exactly ceil(log$_2$(p_bits²)) escape squarings are applied (= 12 for 57 bits). This is the smallest uniform count that guarantees every starting exponent 1 ≤ a < p_bits² reaches a × 2^k ≥ p_bits², without risk of wrapping past the group order.
 
 ### 4.10 Keyed Initialization
 
@@ -307,7 +307,7 @@ Feng [Feng2023:quantum-attack-bm] analyzed quantum attacks on the Blum-Micali ge
 
 ChaCha20 [Bernstein2008:chacha20] and AES-CTR represent the current practical standard for high-speed stream generation, achieving 10-40 Gbit/s through carefully designed permutations. NIST SP 800-90A [NIST80090A:drbg-constructions] specifies several DRBG constructions (CTR_DRBG, Hash_DRBG, HMAC_DRBG) based on these symmetric primitives. These generators are fast and widely deployed, but their security is based on symmetric-key cryptanalysis rather than a reduction to a single number-theoretic hardness assumption.
 
-Our construction occupies a middle ground: high practical speed with explicit number-theoretic grounding. The carry predicate is rooted in the structure of ℤ\*_p, and the hidden selector provides an additional layer that does not rely solely on a single computational hardness assumption.
+Our construction occupies a middle ground: high practical speed with explicit number-theoretic grounding. The carry predicate is rooted in the structure of $\mathbb{Z}$\*_p, and the hidden selector provides an additional layer that does not rely solely on a single computational hardness assumption.
 
 ### 5.6 Phase Transitions and Landscape Flatness
 
@@ -494,7 +494,7 @@ y_{i+1} = y_i^2 mod p             if b_i = 0
 y_{i+1} = y_i^2 * g mod p         if b_i = 1
 ```
 
-Going backward from y = g^a: if a is even, the predecessor is an exponent-halving predecessor of y; if a is odd, the predecessor is an exponent-halving predecessor of y · g^{−1}. At each step, the oracle reveals the correct branch bit b_i and the correct predecessor. Repeating for ⌈log₂ |G|⌉ levels recovers all bits of a, hence recovers the discrete logarithm. □
+Going backward from y = g^a: if a is even, the predecessor is an exponent-halving predecessor of y; if a is odd, the predecessor is an exponent-halving predecessor of y · g^{−1}. At each step, the oracle reveals the correct branch bit b_i and the correct predecessor. Repeating for ⌈log$_2$ |G|⌉ levels recovers all bits of a, hence recovers the discrete logarithm. □
 
 An oracle for choosing the exponent-consistent backward branch implies an efficient DLog solver. This does not prove that DLog hardness *is* square-root branching ambiguity — known DLog algorithms (Pollard rho, index calculus) do not invert square-and-multiply directly. But it establishes that resolving this ambiguity is at least as powerful as solving DLog.
 
