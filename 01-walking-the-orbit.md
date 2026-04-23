@@ -528,6 +528,9 @@ At powmod_rate=0, the generator applies one such level per rotation cycle. At po
 
 **[Galbraith2010:equivalence-classes-dlog]** Galbraith, S.D. & Ruprai, R.S. (2010). Using Equivalence Classes to Accelerate Solving the Discrete Logarithm Problem in a Short Interval. *Public Key Cryptography — PKC 2010*, LNCS 6056, 368–383. DOI: 10.1007/978-3-642-13013-7_22
 
+## License
+
+This work is licensed under the Creative Commons Attribution 4.0 International License (CC BY 4.0).
 ---
 
 *Implementation: carry_rng_lib.h (header-only, MIT license, configurable prime, AVX-512 / ARM NEON)*
