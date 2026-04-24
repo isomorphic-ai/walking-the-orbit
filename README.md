@@ -13,7 +13,6 @@ This repository contains the paper source and C implementations used to experime
 ```text
 .
 ├── 01-walking-the-orbit.md   # Paper source
-├── header.tex                # LaTeX/Pandoc header
 └── src/
     ├── carry_rng_lib.h       # AVX-512-oriented header-only implementation
     ├── bench2.c              # AVX-512 benchmark / fast-path experiment
