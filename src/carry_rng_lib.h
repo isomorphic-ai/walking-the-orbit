@@ -364,6 +364,225 @@ static inline void carry_rng_init_keyed(carry_rng_t *rng, const uint8_t real_sec
 }
 
 /* ══════════════════════════════════════════════════════
+ * carry_mix — Full-width output mixing primitive
+ *
+ * XOR register a (φ-multiplied) into running,
+ * byte-permute, XOR register b.
+ * One call produces 64 bytes of output.
+ * ══════════════════════════════════════════════════════ */
+
+static inline __m512i carry_mix(__m512i running, __m512i a, __m512i b, __m512i perm) {
+    __m512i phi_k = _mm512_set1_epi64((long long)CARRY_PHI_K);
+    __m512i m = _mm512_mullo_epi64(a, phi_k);
+    running = _mm512_xor_si512(running, m);
+    running = _mm512_permutexvar_epi8(perm, running);
+    running = _mm512_xor_si512(running, b);
+    return running;
+}
+
+/* ══════════════════════════════════════════════════════
+ * carry_perm_walk — Self-composing permutation orbit
+ *
+ * Each byte index gets 'rot' added (mod 64), then the
+ * permutation is shuffled by the new indices.
+ * A mini orbit walk on the permutation itself.
+ * ══════════════════════════════════════════════════════ */
+
+static inline __m512i carry_perm_walk(__m512i perm_vec, uint8_t rot) {
+    __m512i offset = _mm512_set1_epi8((char)rot);
+    __m512i mask63 = _mm512_set1_epi8(63);
+    __m512i idx = _mm512_and_si512(
+        _mm512_add_epi8(perm_vec, offset), mask63);
+    return _mm512_permutexvar_epi8(idx, perm_vec);
+}
+
+/* ══════════════════════════════════════════════════════
+ * carry_dh_t — Self-contained background DH
+ *
+ * Computes 2^a mod p one exponent bit per tick.
+ * When done, result is ready to multiply into target lanes.
+ * Caller is responsible for applying via carry_dh_apply().
+ * ══════════════════════════════════════════════════════ */
+
+typedef struct {
+    uint64_t accum;     /* running 2^(partial) mod p */
+    uint64_t exp;       /* remaining exponent bits, consumed LSB-first */
+    uint64_t p;         /* target prime */
+    int target;         /* which register (0-3) */
+    int active;         /* 1 = computing, 0 = idle */
+} carry_dh_t;
+
+static inline void carry_dh_start(carry_dh_t *dh, uint64_t seed, uint64_t p, int target) {
+    dh->exp = seed;
+    dh->accum = 1;
+    dh->p = p;
+    dh->target = target;
+    dh->active = 1;
+}
+
+/* Returns: 0 = still working or idle, 1 = just completed */
+static inline int carry_dh_tick(carry_dh_t *dh) {
+    if (!dh->active) return 0;
+    if (dh->exp == 0) {
+        dh->active = 0;
+        return 1;  /* result ready in dh->accum */
+    }
+    /* dh_exp stores the exponent bits in reversed order.
+     * Consuming LSB-first therefore implements left-to-right
+     * square-and-multiply on the original exponent. */
+    __uint128_t sq = (__uint128_t)dh->accum * dh->accum;
+    dh->accum = (uint64_t)(sq % dh->p);
+    if (dh->exp & 1) {
+        dh->accum = dh->accum << 1;
+        if (dh->accum >= dh->p) dh->accum -= dh->p;
+    }
+    dh->exp >>= 1;
+    return 0;
+}
+
+/* Apply completed DH to register: mod + multiply in one pass */
+static inline void carry_dh_apply(__m512i *reg, carry_dh_t *dh) {
+    uint64_t lanes[8];
+    _mm512_storeu_si512((__m512i*)lanes, *reg);
+    for (int l = 0; l < 8; l++) {
+        lanes[l] = lanes[l] % dh->p;
+        __uint128_t prod = (__uint128_t)lanes[l] * dh->accum;
+        lanes[l] = (uint64_t)(prod % dh->p);
+        if (lanes[l] == 0) lanes[l] = 1;
+    }
+    *reg = _mm512_loadu_si512((__m512i*)lanes);
+}
+
+/* ══════════════════════════════════════════════════════
+ * Miller-Rabin (deterministic for < 2^64)
+ * Uses 7 witnesses — sufficient for all 64-bit integers.
+ * ══════════════════════════════════════════════════════ */
+
+static inline uint64_t carry_mulmod(uint64_t a, uint64_t b, uint64_t m) {
+    return (unsigned __int128)a * b % m;
+}
+
+static inline uint64_t carry_powmod_mr(uint64_t base, uint64_t exp, uint64_t mod) {
+    uint64_t result = 1;
+    base %= mod;
+    while (exp > 0) {
+        if (exp & 1) result = carry_mulmod(result, base, mod);
+        exp >>= 1;
+        base = carry_mulmod(base, base, mod);
+    }
+    return result;
+}
+
+static inline int carry_mr_witness(uint64_t n, uint64_t a) {
+    if (n % a == 0) return n == a;
+    uint64_t d = n - 1;
+    int r = 0;
+    while (d % 2 == 0) { d /= 2; r++; }
+    uint64_t x = carry_powmod_mr(a, d, n);
+    if (x == 1 || x == n - 1) return 1;
+    for (int i = 0; i < r - 1; i++) {
+        x = carry_mulmod(x, x, n);
+        if (x == n - 1) return 1;
+    }
+    return 0;
+}
+
+static inline int carry_is_prime(uint64_t n) {
+    if (n < 2) return 0;
+    if (n <= 3) return 1;
+    if (n % 2 == 0 || n % 3 == 0) return 0;
+    static const uint64_t w[] = {2, 3, 5, 7, 11, 13, 17};
+    for (int i = 0; i < 7; i++) {
+        if (n == w[i]) return 1;
+        if (!carry_mr_witness(n, w[i])) return 0;
+    }
+    return 1;
+}
+
+static inline int carry_is_safe_prime(uint64_t p) {
+    if (!carry_is_prime(p)) return 0;
+    return carry_is_prime((p - 1) / 2);
+}
+
+/* ══════════════════════════════════════════════════════
+ * carry_finder_t — Self-contained safe prime finder
+ *
+ * q-first Markov chain: sieve → MR(q) → MR(p)
+ * One step per tick. p = 2q+1, p must be 6k+5.
+ * ══════════════════════════════════════════════════════ */
+
+typedef struct {
+    uint64_t k;             /* scan position */
+    uint64_t q;             /* stashed candidate between steps */
+    uint64_t prime;         /* result p = 2q+1 */
+    uint64_t range_lo;
+    uint64_t range_hi;
+    int step;               /* 0=sieve, 1=MR(q), 2=MR(p) */
+    int pair;               /* 0=6k+5, 1=6k+7 */
+    int found;
+    int p_bits;
+    int rotate_reg;         /* which register to rotate next */
+    int total_rotations;
+} carry_finder_t;
+
+static inline void carry_finder_start(carry_finder_t *f, int min_bits, int max_bits, uint64_t seed) {
+    f->range_lo = 1ULL << (min_bits - 1);
+    f->range_hi = (max_bits >= 63) ? 0x7FFFFFFFFFFFFFFFULL : (1ULL << (max_bits - 1));
+    uint64_t range = f->range_hi - f->range_lo;
+    f->k = (f->range_lo + (seed % range)) / 6;
+    f->step = 0;
+    f->pair = 0;
+    f->q = 0;
+    f->found = 0;
+    f->prime = 0;
+    f->p_bits = 0;
+    /* rotate_reg and total_rotations preserved by caller */
+}
+
+static inline void carry_finder_tick(carry_finder_t *f) {
+    if (f->found) return;
+
+    switch (f->step) {
+    case 0: {
+        uint64_t q = (f->pair == 0) ? 6 * f->k + 5 : 6 * f->k + 7;
+        if (f->pair == 0) f->pair = 1;
+        else { f->pair = 0; f->k++; }
+
+        if (q > f->range_hi) {
+            uint64_t excess = q - f->range_hi;
+            q = f->range_lo + (excess % (f->range_hi - f->range_lo));
+            f->k = q / 6; f->pair = 0;
+        }
+
+        uint64_t p = (q << 1) + 1;
+        if (p % 6 != 5) return;
+        if (q % 2 == 0 || q % 3 == 0 || q % 5 == 0 || q % 7 == 0 ||
+            q % 11 == 0 || q % 13 == 0 || q % 17 == 0 || q % 19 == 0 ||
+            q % 23 == 0 || q % 29 == 0 || q % 31 == 0) return;
+        if (p % 5 == 0 || p % 7 == 0 || p % 11 == 0 ||
+            p % 13 == 0 || p % 17 == 0 || p % 19 == 0 || p % 23 == 0) return;
+
+        f->q = q;
+        f->step = 1;
+        return;
+    }
+    case 1:
+        if (!carry_is_prime(f->q)) { f->step = 0; return; }
+        f->step = 2;
+        return;
+    case 2: {
+        uint64_t p = (f->q << 1) + 1;
+        if (!carry_is_prime(p)) { f->step = 0; return; }
+        f->prime = p;
+        f->found = 1;
+        f->p_bits = 64 - __builtin_clzll(p);
+        f->step = 0;
+        return;
+    }
+    }
+}
+
+/* ══════════════════════════════════════════════════════
  * Fast XOR+Perm Generator (4-reg, NT, multi-prime)
  *
  * - 4 registers, each with its own safe prime
@@ -388,9 +607,9 @@ typedef struct {
     uint64_t dh_p;          /* which prime we're computing against */
     int dh_target;           /* which register (0-3) gets the result */
     int dh_active;           /* 1 if a DH computation is in progress */
-} carry_rng_fast_t;
+} carry_rng_fast_t_v1;
 
-static inline void carry_rng_fast_init_perm(carry_rng_fast_t *r) {
+static inline void carry_rng_fast_init_perm_v1(carry_rng_fast_t_v1 *r) {
     for (int i = 0; i < 64; i++) r->perm[i] = (uint8_t)i;
     uint64_t lanes[8];
     _mm512_storeu_si512((__m512i*)lanes, r->reg[0]);
@@ -412,7 +631,7 @@ static inline void carry_rng_fast_init_perm(carry_rng_fast_t *r) {
 
 /* Start a background DH computation: 2^seed mod p[target].
  * seed comes from orbit lane entropy. */
-static inline void carry_rng_fast_dh_start(carry_rng_fast_t *r, uint64_t seed, int target) {
+static inline void carry_rng_fast_dh_start_v1(carry_rng_fast_t_v1 *r, uint64_t seed, int target) {
     r->dh_exp = seed;
     r->dh_accum = 1;
     r->dh_p = r->p[target];
@@ -427,7 +646,7 @@ static inline void carry_rng_fast_dh_start(carry_rng_fast_t *r, uint64_t seed, i
  *   - shift exp right
  * When exp reaches 0, apply result to all lanes of target register.
  * Returns 1 if DH just completed, 0 otherwise. */
-static inline int carry_rng_fast_dh_tick(carry_rng_fast_t *r) {
+static inline int carry_rng_fast_dh_tick_v1(carry_rng_fast_t_v1 *r) {
     if (!r->dh_active) return 0;
 
     if (r->dh_exp == 0) {
@@ -472,7 +691,7 @@ static inline int carry_rng_fast_dh_tick(carry_rng_fast_t *r) {
     return 0;
 }
 
-static inline void carry_rng_fast_gen(carry_rng_fast_t *r, uint8_t *out, size_t n) {
+static inline void carry_rng_fast_gen_v1(carry_rng_fast_t_v1 *r, uint8_t *out, size_t n) {
     __m512i pv0 = _mm512_set1_epi64(r->p[0]);
     __m512i pv1 = _mm512_set1_epi64(r->p[1]);
     __m512i pv2 = _mm512_set1_epi64(r->p[2]);
@@ -542,67 +761,17 @@ static inline void carry_rng_fast_gen(carry_rng_fast_t *r, uint8_t *out, size_t 
 }
 
 /* ══════════════════════════════════════════════════════
- * Miller-Rabin (deterministic for < 2^64)
- * ══════════════════════════════════════════════════════ */
-
-static inline uint64_t carry_mulmod(uint64_t a, uint64_t b, uint64_t m) {
-    return (unsigned __int128)a * b % m;
-}
-
-static inline uint64_t carry_powmod_mr(uint64_t base, uint64_t exp, uint64_t mod) {
-    uint64_t result = 1;
-    base %= mod;
-    while (exp > 0) {
-        if (exp & 1) result = carry_mulmod(result, base, mod);
-        exp >>= 1;
-        base = carry_mulmod(base, base, mod);
-    }
-    return result;
-}
-
-static inline int carry_mr_witness(uint64_t n, uint64_t a) {
-    if (n % a == 0) return n == a;
-    uint64_t d = n - 1;
-    int r = 0;
-    while (d % 2 == 0) { d /= 2; r++; }
-    uint64_t x = carry_powmod_mr(a, d, n);
-    if (x == 1 || x == n - 1) return 1;
-    for (int i = 0; i < r - 1; i++) {
-        x = carry_mulmod(x, x, n);
-        if (x == n - 1) return 1;
-    }
-    return 0;
-}
-
-static inline int carry_is_prime(uint64_t n) {
-    if (n < 2) return 0;
-    if (n <= 3) return 1;
-    if (n % 2 == 0 || n % 3 == 0) return 0;
-    static const uint64_t w[] = {2, 3, 5, 7, 11, 13, 17};
-    for (int i = 0; i < 7; i++) {
-        if (n == w[i]) return 1;
-        if (!carry_mr_witness(n, w[i])) return 0;
-    }
-    return 1;
-}
-
-static inline int carry_is_safe_prime(uint64_t p) {
-    if (!carry_is_prime(p)) return 0;
-    return carry_is_prime((p - 1) / 2);
-}
-
-/* ══════════════════════════════════════════════════════
  * Incremental Safe Prime Finder
  *
- * Call carry_prime_finder_step() once per block flush.
+ * Call carry_prime_finder_step_v1() once per block flush.
  * It does ONE candidate test per call. When it finds a
  * safe prime, it sets finder->found = 1.
  *
  * Usage:
- *   carry_prime_finder_t finder;
- *   carry_prime_finder_start(&finder, min_bits, max_bits, seed);
+ *   carry_prime_finder_t_v1 finder;
+ *   carry_prime_finder_start_v1(&finder, min_bits, max_bits, seed);
  *   // in gen loop:
- *   carry_prime_finder_step(&finder);
+ *   carry_prime_finder_step_v1(&finder);
  *   if (finder.found) { use finder.prime; restart; }
  * ══════════════════════════════════════════════════════ */
 
@@ -618,9 +787,9 @@ typedef struct {
     int p_bits;             /* bit width of found prime */
     int rotate_reg;         /* which register (0-3) to rotate next */
     int total_rotations;    /* how many primes have been swapped in */
-} carry_prime_finder_t;
+} carry_prime_finder_t_v1;
 
-static inline void carry_prime_finder_start(carry_prime_finder_t *f,
+static inline void carry_prime_finder_start_v1(carry_prime_finder_t_v1 *f,
                                              int min_bits, int max_bits,
                                              uint64_t seed) {
     /* q range: for p in [2^min_bits, 2^max_bits], q = (p-1)/2 */
@@ -641,7 +810,7 @@ static inline void carry_prime_finder_start(carry_prime_finder_t *f,
     /* Preserve rotate_reg and total_rotations — caller manages these */
 }
 
-static inline void carry_prime_finder_step(carry_prime_finder_t *f) {
+static inline void carry_prime_finder_step_v1(carry_prime_finder_t_v1 *f) {
     if (f->found) return;
 
     switch (f->step) {
@@ -720,14 +889,14 @@ static inline void carry_prime_finder_step(carry_prime_finder_t *f) {
 /* ══════════════════════════════════════════════════════
  * Fast generator with background prime rotation
  *
- * Wraps carry_rng_fast_t + carry_prime_finder_t.
+ * Wraps carry_rng_fast_t_v1 + carry_prime_finder_t_v1.
  * After each 128-byte block, does one finder step.
  * When a new prime is found, hot-swaps one register.
  * ══════════════════════════════════════════════════════ */
 
-static inline void carry_rng_fast_gen_with_rotation(
-    carry_rng_fast_t *r,
-    carry_prime_finder_t *f,
+static inline void carry_rng_fast_gen_with_rotation_v1(
+    carry_rng_fast_t_v1 *r,
+    carry_prime_finder_t_v1 *f,
     uint8_t *out, size_t n
 ) {
     int rotate_reg = f->rotate_reg;
@@ -829,7 +998,7 @@ static inline void carry_rng_fast_gen_with_rotation(
                 /* Restart finder for next register */
                 rotate_reg = (tgt + 1) & 3;
                 int rotations_so_far = f->total_rotations + 1;
-                carry_prime_finder_start(f, 47, 61, next_seed);
+                carry_prime_finder_start_v1(f, 47, 61, next_seed);
                 f->total_rotations = rotations_so_far;
                 f->rotate_reg = rotate_reg;
                 f->found = 0;
@@ -851,7 +1020,7 @@ static inline void carry_rng_fast_gen_with_rotation(
             /* No DH running — advance the prime finder */
             if (++finder_tick >= 64) {
                 finder_tick = 0;
-                carry_prime_finder_step(f);
+                carry_prime_finder_step_v1(f);
 
                 if (f->found) {
                     /* Stash the prime, extract DH seed from lanes, start DH.
@@ -905,7 +1074,7 @@ static inline void carry_rng_fast_gen_with_rotation(
  *            more = more prime rotations before first output
  * ══════════════════════════════════════════════════════ */
 
-static inline void carry_rng_fast_init_keyed(carry_rng_fast_t *rng,
+static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
                                               const uint8_t key[32],
                                               size_t burn_size) {
     uint8_t secret[32], h[32], pub_bytes[8];
@@ -967,7 +1136,7 @@ static inline void carry_rng_fast_init_keyed(carry_rng_fast_t *rng,
     }
 
     /* Phase 2: Init permutation + running mask */
-    carry_rng_fast_init_perm(rng);
+    carry_rng_fast_init_perm_v1(rng);
     /* running_mask starts at zero — burn-in will saturate it */
 
     /* Phase 3: Burn-in with prime rotation */
@@ -982,8 +1151,8 @@ static inline void carry_rng_fast_init_keyed(carry_rng_fast_t *rng,
         uint64_t finder_seed = seed_lanes[0] ^ seed_lanes[3] ^
                                seed_lanes[5] ^ seed_lanes[7];
 
-        carry_prime_finder_t finder;
-        carry_prime_finder_start(&finder, 47, 61, finder_seed);
+        carry_prime_finder_t_v1 finder;
+        carry_prime_finder_start_v1(&finder, 47, 61, finder_seed);
         finder.rotate_reg = 0;
         finder.total_rotations = 0;
 
@@ -992,7 +1161,7 @@ static inline void carry_rng_fast_init_keyed(carry_rng_fast_t *rng,
             size_t chunk = burn_size - burned;
             if (chunk > BURN_CHUNK) chunk = BURN_CHUNK;
 
-            carry_rng_fast_gen_with_rotation(rng, &finder,
+            carry_rng_fast_gen_with_rotation_v1(rng, &finder,
                                               burn_buf, chunk);
             burned += chunk;
         }
@@ -1011,9 +1180,9 @@ static inline void carry_rng_fast_init_keyed(carry_rng_fast_t *rng,
 }
 
 /* Convenience: default burn-in */
-static inline void carry_rng_fast_init(carry_rng_fast_t *rng,
+static inline void carry_rng_fast_init_v1(carry_rng_fast_t_v1 *rng,
                                         const uint8_t key[32]) {
-    carry_rng_fast_init_keyed(rng, key, CARRY_FAST_BURN_DEFAULT);
+    carry_rng_fast_init_keyed_v1(rng, key, CARRY_FAST_BURN_DEFAULT);
 }
 
 #endif /* CARRY_RNG_LIB_H */
