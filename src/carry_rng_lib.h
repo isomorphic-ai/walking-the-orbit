@@ -1060,18 +1060,8 @@ static inline void carry_rng_fast_gen_with_rotation_v1(
 #define CARRY_FAST_BURN_DEFAULT (20 * 1024 * 1024) /* 20 MB default */
 
 /* ══════════════════════════════════════════════════════
- * Keyed Init for Fast Generator
- *
- * Phase 1: DH chain seeds 32 lanes from 256-bit key
- * Phase 2: Init permutation + zero running mask
- * Phase 3: Burn-in with prime rotation
- *          - saturates running mask
- *          - rotates all 4 primes to secret values
- *          - shuffles permutation
- * Phase 4: Wipe intermediates
- *
- * burn_size: bytes of burn-in (min 20MB, default 20MB)
- *            more = more prime rotations before first output
+ * Keyed Init (v1 — uses carry_rng_fast_t_v1)
+ * Kept until bench2-2 on new types is verified.
  * ══════════════════════════════════════════════════════ */
 
 static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
@@ -1079,23 +1069,18 @@ static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
                                               size_t burn_size) {
     uint8_t secret[32], h[32], pub_bytes[8];
 
-    /* Enforce minimum burn-in */
     if (burn_size < CARRY_FAST_BURN_MIN)
         burn_size = CARRY_FAST_BURN_MIN;
-    /* Align to 128 bytes (block size) */
     burn_size = (burn_size + 127) & ~127ULL;
 
-    /* Phase 1: Start with public safe primes */
     rng->p[0] = CARRY_FAST_P0;
     rng->p[1] = CARRY_FAST_P1;
     rng->p[2] = CARRY_FAST_P2;
     rng->p[3] = CARRY_FAST_P3;
 
-    /* Derive secret from key */
     carry_hmac256(key, 32,
                   (const uint8_t*)"Franz-Blum-Micali Fast RNG", 26, secret);
 
-    /* DH chain: 32 lanes across 4 registers */
     uint8_t zero = 0;
     carry_hmac256(secret, 32, &zero, 1, h);
 
@@ -1111,7 +1096,6 @@ static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
         { uint64_t k = 1; while (k < null_zone) { k <<= 1; escape_sq++; } }
 
         for (int lane = 0; lane < 8; lane++) {
-            /* Two passes per lane for full mixing */
             for (int pass = 0; pass < 2; pass++) {
                 memcpy(pub_bytes, &pub, 8);
                 carry_hmac256(secret, 32, pub_bytes, 8, h);
@@ -1121,7 +1105,6 @@ static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
                 pub = carry_powmod(pub, b, rng->p[reg_idx]);
                 if (pub == 0) pub = 1;
 
-                /* Null zone escape */
                 if (running_exp < null_zone) {
                     for (int j = 0; j < escape_sq; j++) {
                         __uint128_t sq = (__uint128_t)pub * pub;
@@ -1135,17 +1118,12 @@ static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
         }
     }
 
-    /* Phase 2: Init permutation + running mask */
     carry_rng_fast_init_perm_v1(rng);
-    /* running_mask starts at zero — burn-in will saturate it */
 
-    /* Phase 3: Burn-in with prime rotation */
     {
-        /* Stack-allocate burn buffer in chunks to avoid huge stack frame */
-        #define BURN_CHUNK (64 * 1024)  /* 64 KB chunks */
-        uint8_t burn_buf[BURN_CHUNK] __attribute__((aligned(64)));
+        #define BURN_CHUNK_V1 (64 * 1024)
+        uint8_t burn_buf[BURN_CHUNK_V1] __attribute__((aligned(64)));
 
-        /* Seed finder from initial lane state */
         uint64_t seed_lanes[8];
         _mm512_storeu_si512((__m512i*)seed_lanes, rng->reg[0]);
         uint64_t finder_seed = seed_lanes[0] ^ seed_lanes[3] ^
@@ -1159,15 +1137,160 @@ static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
         size_t burned = 0;
         while (burned < burn_size) {
             size_t chunk = burn_size - burned;
-            if (chunk > BURN_CHUNK) chunk = BURN_CHUNK;
+            if (chunk > BURN_CHUNK_V1) chunk = BURN_CHUNK_V1;
+            carry_rng_fast_gen_with_rotation_v1(rng, &finder, burn_buf, chunk);
+            burned += chunk;
+        }
+        #undef BURN_CHUNK_V1
 
-            carry_rng_fast_gen_with_rotation_v1(rng, &finder,
-                                              burn_buf, chunk);
+        volatile uint8_t *vb = burn_buf;
+        for (size_t j = 0; j < sizeof(burn_buf); j++) vb[j] = 0;
+    }
+
+    volatile uint8_t *vs = secret;
+    for (int i = 0; i < 32; i++) vs[i] = 0;
+    volatile uint8_t *vh = h;
+    for (int i = 0; i < 32; i++) vh[i] = 0;
+}
+
+static inline void carry_rng_fast_init_v1(carry_rng_fast_t_v1 *rng,
+                                        const uint8_t key[32]) {
+    carry_rng_fast_init_keyed_v1(rng, key, CARRY_FAST_BURN_DEFAULT);
+}
+
+/* ══════════════════════════════════════════════════════
+ * Keyed Init for carry_fast_ctx_t (v2 — new clean types)
+ *
+ * Phase 1: DH chain seeds 32 lanes from 256-bit key
+ * Phase 2: Init permutation + zero running mask
+ * Phase 3: Burn-in with rotation (calls gen_fast_rotate)
+ * Phase 4: Wipe intermediates
+ *
+ * gen_fn: the generation function used for burn-in
+ *         (allows caller to pass gen_fast_rotate or any variant)
+ * ══════════════════════════════════════════════════════ */
+
+typedef void (*carry_fast_gen_fn)(void *ctx, uint8_t *buf, size_t n);
+
+static inline void carry_fast_init_keyed(
+    void *vctx,
+    const uint8_t key[32],
+    size_t burn_size,
+    carry_fast_gen_fn burn_fn
+) {
+    /* Cast — the caller passes their ctx type, we access the common fields */
+    /* The struct must start with: reg[4], p[4], perm[64], perm_vec, running_mask,
+     * finder, dh, tick — as in carry_fast_ctx_t */
+    __m512i *reg;
+    uint64_t *p;
+    uint8_t *perm;
+    __m512i *perm_vec_p;
+    __m512i *running_mask_p;
+
+    /* Access via byte offsets matching carry_fast_ctx_t layout */
+    typedef struct {
+        __m512i reg[4];
+        uint64_t p[4];
+        uint8_t perm[64];
+        __m512i perm_vec;
+        __m512i running_mask;
+        carry_finder_t finder;
+        carry_dh_t dh;
+        int tick;
+    } ctx_layout_t;
+
+    ctx_layout_t *ctx = (ctx_layout_t *)vctx;
+
+    uint8_t secret[32], h[32], pub_bytes[8];
+
+    if (burn_size < CARRY_FAST_BURN_MIN)
+        burn_size = CARRY_FAST_BURN_MIN;
+    burn_size = (burn_size + 127) & ~127ULL;
+
+    /* Phase 1: Start with public safe primes */
+    ctx->p[0] = CARRY_FAST_P0;
+    ctx->p[1] = CARRY_FAST_P1;
+    ctx->p[2] = CARRY_FAST_P2;
+    ctx->p[3] = CARRY_FAST_P3;
+
+    /* Derive secret from key */
+    carry_hmac256(key, 32,
+                  (const uint8_t*)"Franz-Blum-Micali Fast RNG", 26, secret);
+
+    /* DH chain: 32 lanes across 4 registers */
+    uint8_t zero = 0;
+    carry_hmac256(secret, 32, &zero, 1, h);
+
+    for (int reg_idx = 0; reg_idx < 4; reg_idx++) {
+        uint64_t order = ctx->p[reg_idx] - 1;
+        uint64_t a = carry_hmac_to_num(h, order);
+        uint64_t pub = carry_powmod(2, a, ctx->p[reg_idx]);
+        uint64_t running_exp = a;
+
+        int p_bits = 64 - __builtin_clzll(ctx->p[reg_idx]);
+        uint64_t null_zone = (uint64_t)p_bits * p_bits;
+        int escape_sq = 0;
+        { uint64_t k = 1; while (k < null_zone) { k <<= 1; escape_sq++; } }
+
+        for (int lane = 0; lane < 8; lane++) {
+            for (int pass = 0; pass < 2; pass++) {
+                memcpy(pub_bytes, &pub, 8);
+                carry_hmac256(secret, 32, pub_bytes, 8, h);
+                uint64_t b = carry_hmac_to_num(h, order);
+
+                running_exp = (uint64_t)(((__uint128_t)running_exp * b) % order);
+                pub = carry_powmod(pub, b, ctx->p[reg_idx]);
+                if (pub == 0) pub = 1;
+
+                if (running_exp < null_zone) {
+                    for (int j = 0; j < escape_sq; j++) {
+                        __uint128_t sq = (__uint128_t)pub * pub;
+                        pub = (uint64_t)(sq % ctx->p[reg_idx]);
+                        if (pub == 0) pub = 1;
+                        running_exp = (uint64_t)(((__uint128_t)running_exp * 2) % order);
+                    }
+                }
+            }
+            carry_set_lane(&ctx->reg[reg_idx], lane, pub);
+        }
+    }
+
+    /* Phase 2: Init permutation */
+    for (int i = 0; i < 64; i++) ctx->perm[i] = (uint8_t)i;
+    uint64_t lanes[8];
+    _mm512_storeu_si512((__m512i*)lanes, ctx->reg[0]);
+    uint64_t seed = lanes[0];
+    for (int i = 63; i > 0; i--) {
+        seed = seed * 6364136223846793005ULL + 1;
+        int j = (int)((seed >> 33) % (uint64_t)(i + 1));
+        uint8_t tmp = ctx->perm[i];
+        ctx->perm[i] = ctx->perm[j];
+        ctx->perm[j] = tmp;
+    }
+    ctx->perm_vec = _mm512_loadu_si512((__m512i*)ctx->perm);
+    ctx->running_mask = _mm512_setzero_si512();
+    ctx->dh.active = 0;
+    ctx->tick = 0;
+    ctx->finder.rotate_reg = 0;
+    ctx->finder.total_rotations = 0;
+
+    uint64_t finder_seed = lanes[0] ^ lanes[3] ^ lanes[5] ^ lanes[7];
+    carry_finder_start(&ctx->finder, 47, 61, finder_seed);
+
+    /* Phase 3: Burn-in — call the actual gen function */
+    {
+        #define BURN_CHUNK (64 * 1024)
+        uint8_t burn_buf[BURN_CHUNK] __attribute__((aligned(64)));
+
+        size_t burned = 0;
+        while (burned < burn_size) {
+            size_t chunk = burn_size - burned;
+            if (chunk > BURN_CHUNK) chunk = BURN_CHUNK;
+            burn_fn(vctx, burn_buf, chunk);
             burned += chunk;
         }
         #undef BURN_CHUNK
 
-        /* Wipe burn buffer */
         volatile uint8_t *vb = burn_buf;
         for (size_t j = 0; j < sizeof(burn_buf); j++) vb[j] = 0;
     }
@@ -1180,9 +1303,9 @@ static inline void carry_rng_fast_init_keyed_v1(carry_rng_fast_t_v1 *rng,
 }
 
 /* Convenience: default burn-in */
-static inline void carry_rng_fast_init_v1(carry_rng_fast_t_v1 *rng,
-                                        const uint8_t key[32]) {
-    carry_rng_fast_init_keyed_v1(rng, key, CARRY_FAST_BURN_DEFAULT);
+static inline void carry_fast_init(void *ctx, const uint8_t key[32],
+                                   carry_fast_gen_fn burn_fn) {
+    carry_fast_init_keyed(ctx, key, CARRY_FAST_BURN_DEFAULT, burn_fn);
 }
 
 #endif /* CARRY_RNG_LIB_H */

@@ -296,7 +296,15 @@ int main(void) {
     carry_rng_init_keyed(&safe, key);
 
     carry_fast_ctx_t fast;
-    init_from_safe(&fast, &safe, primes);
+    carry_fast_init_keyed(&fast, key, CARRY_FAST_BURN_DEFAULT,
+                          (carry_fast_gen_fn)gen_fast_rotate);
+
+    printf("─── Keyed Init ───\n\n");
+    for (int j = 0; j < 4; j++) {
+        int bits = 64 - __builtin_clzll(fast.p[j]);
+        printf("  p[%d] = %lu  (%d-bit)\n", j, fast.p[j], bits);
+    }
+    printf("\n");
 
     printf("─── Throughput ───\n\n");
 
