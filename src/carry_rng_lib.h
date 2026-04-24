@@ -19,6 +19,19 @@
 #define CARRY_DEFAULT_P      72057594037931507ULL
 #define CARRY_DEFAULT_P_BITS 57
 
+/* Knuth's multiplicative hash: floor(2^64 / φ).
+ * Multiplying a 57-bit orbit value by this constant spreads it
+ * across all 64 bits via Weyl equidistribution. Required for
+ * full-width output mode to avoid zero-bias in high bytes. */
+#define CARRY_PHI_K          0x9e3779b97f4a7c15ULL
+
+/* Four default safe primes for multi-prime mode (public, hardcoded).
+ * Used as starting primes before burn-in rotates them to secret values. */
+#define CARRY_FAST_P0  72057594037931507ULL   /* 57-bit safe prime */
+#define CARRY_FAST_P1  36028797018965747ULL   /* 55-bit safe prime */
+#define CARRY_FAST_P2   9007199254741067ULL   /* 53-bit safe prime */
+#define CARRY_FAST_P3   1125899906842747ULL   /* 50-bit safe prime */
+
 /* SHA-256 */
 
 static const uint32_t carry_K256[64] = {
@@ -871,14 +884,8 @@ static inline void carry_rng_fast_gen_with_rotation(
 }
 
 /* ══════════════════════════════════════════════════════
- * Default safe primes (public, hardcoded)
- * Used as starting primes before burn-in rotates them.
+ * Burn-in configuration
  * ══════════════════════════════════════════════════════ */
-
-#define CARRY_FAST_P0  72057594037931507ULL   /* 57-bit */
-#define CARRY_FAST_P1  36028797018965747ULL   /* 55-bit */
-#define CARRY_FAST_P2   9007199254741067ULL   /* 53-bit */
-#define CARRY_FAST_P3   1125899906842747ULL   /* 50-bit */
 
 #define CARRY_FAST_BURN_MIN  (20 * 1024 * 1024)   /* 20 MB minimum */
 #define CARRY_FAST_BURN_DEFAULT (20 * 1024 * 1024) /* 20 MB default */
